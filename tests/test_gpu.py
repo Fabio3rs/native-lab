@@ -388,12 +388,14 @@ class SessionIdentityTests(unittest.TestCase):
         self.daemon = "/trusted/native-labd"
         self.pid = 12345
         self.start = "100"
-        self.make_session(3, 2)
+        self.make_session(4, 3)
 
     def make_session(self, policy_version, manifest_version):
         manifest = dict(workspace=self.workspace, profile="default", policy_version=policy_version, manifest_version=manifest_version)
-        if policy_version == 3:
+        if policy_version >= 3:
             manifest["gpu"] = gpu.disabled()
+        if policy_version >= 4:
+            manifest["usb"] = policy.usb.disabled()
         self.digest = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         manifest["policy_digest"] = self.digest
         self.session_id = hashlib.sha256("\0".join((self.workspace, "default", str(policy_version), self.digest)).encode()).hexdigest()[:24]

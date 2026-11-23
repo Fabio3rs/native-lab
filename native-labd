@@ -16,7 +16,7 @@ stage() {
 trap 'status=$?; printf "native-labd: error phase=%s line=%s status=%s\n" "$PHASE" "$LINENO" "$status" >&2' ERR
 
 # Called indirectly by the shutdown trap through dump_bwrap.
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 dump_process() {
     local pid=$1 line
     printf 'native-labd: process pid=%s\n' "$pid" >&2
@@ -31,7 +31,7 @@ dump_process() {
 }
 
 # Called indirectly by the shutdown trap.
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 dump_bwrap() {
     local child children
     dump_process "$BWRAP_PID"
@@ -81,6 +81,7 @@ RUNTIME_ROOT=
 BWRAP_BIN=
 PYTHON_BIN=
 FLOCK_BIN=
+TIMEOUT_BIN=
 
 while (($#)); do
     case "$1" in
@@ -108,12 +109,13 @@ done
 [[ -d "$RUNTIME_ROOT" && ! -L "$RUNTIME_ROOT" ]] || die 'invalid runtime root'
 path_is_within "$SESSION_DIR" "$RUNTIME_ROOT" || die 'session directory is outside runtime root'
 [[ "$POLICY_DIGEST" =~ ^[0-9a-f]{64}$ ]] || die 'invalid policy digest'
-[[ "$POLICY_VERSION" == 3 ]] || die 'unsupported policy version'
+[[ "$POLICY_VERSION" == 4 ]] || die 'unsupported policy version'
 [[ -r "$POLICY_FILE" && -r "$POLICY_HELPER" ]] || die 'policy files are not readable'
 
 resolve_host_tool bwrap BWRAP_BIN
 resolve_host_tool python3 PYTHON_BIN
 resolve_host_tool flock FLOCK_BIN
+resolve_host_tool timeout TIMEOUT_BIN
 
 SCRIPT_DIR=$(dirname -- "$(realpath -- "$0")")
 SESSION_SCRIPT="$SCRIPT_DIR/native-lab-session"
@@ -189,19 +191,21 @@ stage 'waiting for policy mount lock'
 stage 'policy mount lock acquired'
 
 BWRAP_PID=
+USB_WATCH_PID=
+USB_WATCH_STATE="$SESSION_DIR/usb-watch.json"
 SYNTHETICS_REGISTERED=0
 POLICY_LOCK_HELD=1
 
 # Callback invoked indirectly by the EXIT/signal trap.
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 unregister_synthetics() {
     (( SYNTHETICS_REGISTERED )) || return 0
     if (( ! POLICY_LOCK_HELD )); then
         exec {POLICY_LOCK_FD}>"$POLICY_MOUNT_LOCK" || return 1
-        "$FLOCK_BIN" -x "$POLICY_LOCK_FD" || return 1
+        "$FLOCK_BIN" -w 1 -x "$POLICY_LOCK_FD" || return 1
         POLICY_LOCK_HELD=1
     fi
-    if ! "$PYTHON_BIN" -I "$POLICY_HELPER" unregister-synthetics \
+    if ! "$TIMEOUT_BIN" -k 1 2 "$PYTHON_BIN" -I "$POLICY_HELPER" unregister-synthetics \
         --policy "$POLICY_FILE" \
         --runtime-root "$RUNTIME_ROOT" \
         --session-id "$SESSION_ID"; then
@@ -211,16 +215,28 @@ unregister_synthetics() {
 }
 
 # Callback invoked indirectly by trap.
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 shutdown() {
     local status=$?
     trap - EXIT INT TERM HUP
     printf 'native-labd: shutdown phase=%s status=%s\n' "$PHASE" "$status" >&2
-    if [[ -n "$BWRAP_PID" ]]; then
-        dump_bwrap
-        kill -TERM "$BWRAP_PID" 2>/dev/null || true
-        wait "$BWRAP_PID" 2>/dev/null || true
-    fi
+    local child deadline
+    [[ -z "$BWRAP_PID" ]] || dump_bwrap
+    for child in "$BWRAP_PID" "$USB_WATCH_PID"; do
+        [[ -z "$child" ]] || kill -TERM "$child" 2>/dev/null || true
+    done
+    deadline=$((SECONDS + 2))
+    while (( SECONDS < deadline )); do
+        if ! { [[ -n "$BWRAP_PID" ]] && kill -0 "$BWRAP_PID" 2>/dev/null; } &&
+           ! { [[ -n "$USB_WATCH_PID" ]] && kill -0 "$USB_WATCH_PID" 2>/dev/null; }; then break; fi
+        sleep 0.05
+    done
+    for child in "$BWRAP_PID" "$USB_WATCH_PID"; do
+        if [[ -n "$child" ]]; then
+            kill -KILL "$child" 2>/dev/null || true
+            wait "$child" 2>/dev/null || true
+        fi
+    done
     if ! unregister_synthetics; then
         printf 'native-labd: failed to clean synthetic mountpoints; preserving them fail-closed\n' >&2
     fi
@@ -251,6 +267,25 @@ INTERNAL_SESSION_SCRIPT=/run/native-lab-bootstrap/native-lab-session
 USER_VALUE=$(id -un)
 # Recheck immediately before bubblewrap. The bootstrap checks the mounted
 # identities again before announcing readiness, closing the path-bind gap.
+USB_ENABLED=$("$PYTHON_BIN" -I "$POLICY_HELPER" value --policy "$POLICY_FILE" --key usb-enabled)
+rm -f -- "$USB_WATCH_STATE"
+if [[ "$USB_ENABLED" == 1 ]]; then
+    stage 'arming USB watcher'
+    (
+        exec {POLICY_LOCK_FD}>&-
+        exec {BWRAP_ARGS_FD}>&-
+        exec "$PYTHON_BIN" -I "$SCRIPT_DIR/native-lab-usb-watch.py" --policy "$POLICY_FILE" --state "$USB_WATCH_STATE" --parent-pid "$$" --parent-start "$START_TICKS"
+    ) &
+    USB_WATCH_PID=$!
+    deadline=$((SECONDS + 3))
+    while [[ ! -f "$USB_WATCH_STATE" ]] && (( SECONDS < deadline )); do
+        kill -0 "$USB_WATCH_PID" 2>/dev/null || die 'USB watcher exited before readiness'
+        sleep 0.05
+    done
+    "$PYTHON_BIN" -I "$POLICY_HELPER" check-usb-watch --policy "$POLICY_FILE" --state "$USB_WATCH_STATE"
+fi
+stage 'validating USB policy on host before launch'
+"$PYTHON_BIN" -I "$POLICY_HELPER" validate-usb --policy "$POLICY_FILE"
 stage 'validating GPU policy on host before launch'
 "$PYTHON_BIN" -I "$POLICY_HELPER" validate-gpu --policy "$POLICY_FILE"
 printf 'native-labd: bootstrap source=%q destination=/run/native-lab-bootstrap; control source=%q destination=/run/native-lab-control; proc=/proc; root remount=read-only; cwd=%q\n' "$SCRIPT_DIR" "$CONTROL_DIR" "$WORKSPACE" >&2
@@ -271,6 +306,8 @@ stage 'launching bubblewrap; waiting for bootstrap acknowledgement'
         --dir /run/native-lab-bootstrap \
         --ro-bind "$SESSION_SCRIPT" "$INTERNAL_SESSION_SCRIPT" \
         --ro-bind "$POLICY_HELPER" /run/native-lab-bootstrap/native-lab-policy.py \
+        --ro-bind "$SCRIPT_DIR/native_lab_usb.py" /run/native-lab-bootstrap/native_lab_usb.py \
+        --ro-bind "$SCRIPT_DIR/native-lab-usb-probe.py" /run/native-lab-bootstrap/native-lab-usb-probe.py \
         --ro-bind "$SCRIPT_DIR/native_lab_gpu.py" /run/native-lab-bootstrap/native_lab_gpu.py \
         --ro-bind "$SCRIPT_DIR/native-lab-gpu-probe.py" /run/native-lab-bootstrap/native-lab-gpu-probe.py \
         --ro-bind "$POLICY_FILE" /run/native-lab-bootstrap/resolved-policy.json \
@@ -299,6 +336,10 @@ rm -f -- "$BWRAP_ARGS_FILE"
 
 deadline=$((SECONDS + MOUNT_SETUP_TIMEOUT_SECONDS))
 while [[ ! -e "$MOUNTS_READY" ]] && (( SECONDS < deadline )); do
+    if [[ -n "$USB_WATCH_PID" ]]; then
+        "$PYTHON_BIN" -I "$POLICY_HELPER" check-usb-watch --policy "$POLICY_FILE" --state "$USB_WATCH_STATE" ||
+            die 'USB watcher unavailable during bootstrap'
+    fi
     if ! kill -0 "$BWRAP_PID" 2>/dev/null; then
         status=0
         wait "$BWRAP_PID" || status=$?
@@ -311,6 +352,11 @@ done
     die "bootstrap acknowledgement missing after ${MOUNT_SETUP_TIMEOUT_SECONDS}s; mount setup or bootstrap checks may be incomplete (see last stage and process state)"
 stage 'bootstrap acknowledged; revalidating GPU policy on host'
 "$PYTHON_BIN" -I "$POLICY_HELPER" validate-gpu --policy "$POLICY_FILE"
+stage 'bootstrap acknowledged; revalidating USB policy on host'
+"$PYTHON_BIN" -I "$POLICY_HELPER" validate-usb --policy "$POLICY_FILE"
+if [[ -n "$USB_WATCH_PID" ]]; then
+    "$PYTHON_BIN" -I "$POLICY_HELPER" check-usb-watch --policy "$POLICY_FILE" --state "$USB_WATCH_STATE"
+fi
 : >"$MOUNTS_RELEASE"
 chmod 600 "$MOUNTS_RELEASE"
 "$FLOCK_BIN" -u "$POLICY_LOCK_FD"
@@ -319,8 +365,20 @@ POLICY_LOCK_HELD=0
 stage 'bootstrap released; waiting for sandbox process'
 
 set +e
-wait "$BWRAP_PID"
-BWRAP_STATUS=$?
+if [[ -n "$USB_WATCH_PID" ]]; then
+    while kill -0 "$BWRAP_PID" 2>/dev/null; do
+        if ! "$PYTHON_BIN" -I "$POLICY_HELPER" check-usb-watch --policy "$POLICY_FILE" --state "$USB_WATCH_STATE"; then
+            printf 'native-labd: USB watcher unavailable; revoking session; details: %s\n' "$USB_WATCH_STATE" >&2
+            exit 1
+        fi
+        sleep 0.25
+    done
+    wait "$BWRAP_PID"
+    BWRAP_STATUS=$?
+else
+    wait "$BWRAP_PID"
+    BWRAP_STATUS=$?
+fi
 set -e
 BWRAP_PID=
 exit "$BWRAP_STATUS"

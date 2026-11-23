@@ -47,7 +47,7 @@ elif command == 'validate-gpu':
             args = ["bash", str(daemon)]
             for name, value in {
                 "workspace": workspace, "session-dir": session,
-                "session-id": "test", "profile": "default", "policy-version": "3",
+                "session-id": "test", "profile": "default", "policy-version": "4",
                 "policy-digest": "0" * 64, "policy-file": policy,
                 "policy-helper": helper, "runtime-root": runtime,
             }.items():

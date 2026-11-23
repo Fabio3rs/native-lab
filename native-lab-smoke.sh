@@ -84,6 +84,10 @@ session_dir=$(awk '/^Runtime:/ {sub(/^Runtime:[[:space:]]*/, ""); print}' <<<"$s
 [[ "$(stat -Lc '%a' "$session_dir/control/ssh_host_ed25519_key")" == 600 ]] || fail 'host key mode is not 0600'
 pass 'runtime directories, socket and private keys use restrictive modes'
 
+"$NATIVE_LAB" doctor usb --session || fail 'disabled USB diagnostic failed'
+"$NATIVE_LAB" run test ! -e /dev/bus/usb || fail 'unauthorized USBFS directory exposed'
+pass 'USB disabled: doctor works over SSH and no USBFS nodes are exposed'
+
 host_netns=$(readlink /proc/self/ns/net)
 host_mountns=$(readlink /proc/self/ns/mnt)
 host_pidns=$(readlink /proc/self/ns/pid)
@@ -97,7 +101,7 @@ pass 'network, mount and PID namespaces are private'
 
 cap_eff=$("$NATIVE_LAB" run sh -c "awk '/CapEff/ {print \$2}' /proc/self/status")
 [[ "$cap_eff" == 0000000000000000 ]] || fail "effective capabilities are not empty: $cap_eff"
-pass 'policy 3 drops all effective capabilities'
+pass 'policy 4 drops all effective capabilities'
 
 # Variables and substitutions in this string intentionally belong to the
 # remote shell inside native-lab.

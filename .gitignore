@@ -16,3 +16,5 @@ __pycache__/
 /.native-lab-policy-smoke.*
 /.native-lab-gpu-smoke.*
 /.native-lab-registry.*
+
+/.native-lab-usb-smoke.*

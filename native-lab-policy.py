@@ -8,6 +8,8 @@ import fcntl
 import hashlib
 import importlib.util
 import json
+import math
+import time
 import os
 import pwd
 import re
@@ -20,13 +22,18 @@ from pathlib import Path
 from typing import Any
 
 
-POLICY_VERSION = 3
-MANIFEST_VERSION = 2
+POLICY_VERSION = 4
+MANIFEST_VERSION = 3
 # Load only the adjacent trusted module, never a module from cwd/PYTHONPATH.
 _gpu_spec = importlib.util.spec_from_file_location("native_lab_gpu", Path(__file__).with_name("native_lab_gpu.py"))
 assert _gpu_spec is not None and _gpu_spec.loader is not None
 gpu = importlib.util.module_from_spec(_gpu_spec)
 _gpu_spec.loader.exec_module(gpu)
+_usb_spec = importlib.util.spec_from_file_location("native_lab_usb", Path(__file__).with_name("native_lab_usb.py"))
+assert _usb_spec is not None and _usb_spec.loader is not None
+usb = importlib.util.module_from_spec(_usb_spec)
+_usb_spec.loader.exec_module(usb)
+
 MAX_DENY_MATCHES = 8192
 SYSTEM_READ_ONLY = (
     "/bin",
@@ -166,6 +173,7 @@ def parse_native_config(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     defaults: dict[str, Any] = {
         "gpu": {},
+        "usb": {},
         "codex": {
             "import_trusted_projects": True,
             "config_path": "~/.codex/config.toml",
@@ -180,7 +188,7 @@ def parse_native_config(
         return defaults, {"version": 1}
 
     raw = load_toml(path, "NativeLab config")
-    allowed_root = {"version", "codex", "filesystem", "gpu"}
+    allowed_root = {"version", "codex", "filesystem", "gpu", "usb"}
     unknown = sorted(set(raw) - allowed_root)
     if unknown:
         fail(f"unknown NativeLab config keys: {', '.join(unknown)}")
@@ -201,6 +209,7 @@ def parse_native_config(
 
     resolved = {
         "gpu": gpu.parse_config(raw.get("gpu"), version),
+        "usb": usb.parse_config(raw.get("usb"), version),
         "codex": {
             "import_trusted_projects": expect_bool(
                 codex.get("import_trusted_projects", True),
@@ -636,6 +645,7 @@ def compile_policy(workspace: str, rg: str, runtime_root: str, read_only: bool =
     manifest: dict[str, Any] = {
         "gpu": gpu.resolve(native["gpu"].get(workspace), workspace, home,
             [e["destination"] for e in system_read_only + user_roots] + trusted_projects),
+        "usb": usb.resolve(native["usb"].get(workspace), workspace),
         "manifest_version": MANIFEST_VERSION,
         "policy_version": POLICY_VERSION,
         "profile": "default",
@@ -720,14 +730,16 @@ def load_manifest(path: Path) -> dict[str, Any]:
     if claimed != actual:
         fail("policy manifest digest mismatch")
     version_pair = (manifest.get("policy_version"), manifest.get("manifest_version"))
-    if version_pair not in {(2, 1), (POLICY_VERSION, MANIFEST_VERSION)}:
+    if version_pair not in {(2, 1), (3, 2), (POLICY_VERSION, MANIFEST_VERSION)}:
         fail("unsupported policy/manifest version")
     for key in ("workspace", "profile"):
         expect_string(manifest.get(key), f"manifest {key}")
     if not os.path.isabs(manifest["workspace"]):
         fail("manifest workspace must be absolute")
-    if version_pair == (POLICY_VERSION, MANIFEST_VERSION):
+    if version_pair in {(3, 2), (POLICY_VERSION, MANIFEST_VERSION)}:
         gpu.validate_schema(manifest.get("gpu"))
+    if version_pair == (POLICY_VERSION, MANIFEST_VERSION):
+        usb.validate_schema(manifest.get("usb"))
     return manifest
 
 
@@ -873,6 +885,8 @@ def emit_bwrap(manifest: dict[str, Any], mask_source: str) -> tuple[bytes, bytes
         fail("old manifests may only be inspected or stopped")
     resources = manifest["gpu"]
     gpu.revalidate(resources)
+    usb_resources = manifest["usb"]
+    usb.revalidate(usb_resources)
     for mount in resources["readonly_mounts"]:
         source = mount["source"]
         if os.path.realpath(source) != source or not os.path.isdir(source):
@@ -897,7 +911,7 @@ def emit_bwrap(manifest: dict[str, Any], mask_source: str) -> tuple[bytes, bytes
     readonly = (
         roots["system_read_only"] + roots["user_read_only"]
         + [{"source": project, "destination": project} for project in roots["trusted_projects"]]
-        + resources["readonly_mounts"]
+        + resources["readonly_mounts"] + usb_resources["readonly_mounts"]
     )
     mounted: set[str] = set()
     for entry in readonly:
@@ -917,6 +931,13 @@ def emit_bwrap(manifest: dict[str, Any], mask_source: str) -> tuple[bytes, bytes
     if resources["nodes"]:
         append_arg(args, "--dir", "/dev/dri")
     for node in resources["nodes"]:
+        append_arg(args, "--dev-bind", node["path"], node["path"])
+    usb_dirs = set()
+    for node in usb_resources["nodes"]:
+        for directory in ("/dev/bus", "/dev/bus/usb", str(Path(node["path"]).parent)):
+            if directory not in usb_dirs:
+                append_arg(args, "--dir", directory)
+                usb_dirs.add(directory)
         append_arg(args, "--dev-bind", node["path"], node["path"])
     workspace = manifest["workspace"]
     append_arg(args, "--bind", workspace, workspace)
@@ -1048,7 +1069,7 @@ def list_sessions(runtime_root: str, workspace: str, daemon: str) -> list[dict[s
             record = session_record(directory, workspace, daemon)
             if record is not None:
                 records.append(record)
-        except (OSError, PolicyError, gpu.GPUError) as error:
+        except (OSError, PolicyError, gpu.GPUError, usb.USBError) as error:
             warn(f"session not eligible for signaling: {directory.name}: {error}")
             records.append(dict(session_id=directory.name, state="unverifiable", policy_digest="-", policy_version="-"))
     return records
@@ -1106,6 +1127,63 @@ def doctor_gpu(workspace: str) -> int:
     return 0
 
 
+def doctor_usb(workspace: str) -> int:
+    """Independent diagnostics; no session creation or permission changes."""
+    workspace = os.path.realpath(workspace)
+    home, _ = real_home()
+    root = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    if not os.path.isabs(root) or overlaps(root, workspace) or overlaps(os.path.realpath(root), workspace):
+        fail("XDG_CONFIG_HOME must be absolute and outside the workspace")
+    config = checked_config_path(os.path.join(root, "native-lab/config.toml"), workspace, "NativeLab config")
+    native, _ = parse_native_config(config)
+    request = native["usb"].get(workspace)
+    print(f"Workspace:       {workspace}")
+    if not request or not request["devices"]:
+        print("USB:             disabled (no workspace authorization)")
+        return 0
+    print("USB policy:      authorized; shared; disconnect stops session")
+    result = 0
+    # Check each rule so one missing device does not hide other problems.
+    for rule in request['devices']:
+        try:
+            resources = usb.resolve(dict(devices=[rule]))
+            print("\n".join(usb.summary(resources)))
+            if resources['nodes']:
+                print(f"USB host open:   OK ({rule['name']}; identity and O_RDWR)")
+        except (usb.USBError, OSError, ValueError) as error:
+            print(f"USB device:      FAILED ({rule['name']}): {error}")
+            if isinstance(error, PermissionError):
+                print("USB permissions: check host udev rules, groups or ACLs; NativeLab does not modify them")
+            result = 1
+    resources = None
+    try:
+        resources = usb.resolve(request)
+    except (usb.USBError, OSError, ValueError) as error:
+        print(f"USB selection:   FAILED: {error}")
+        result = 1
+    if resources is not None and not resources['nodes']:
+        print("USB:             disabled (all optional devices absent)")
+    else:
+        try:
+            import pyudev
+            monitor = pyudev.Monitor.from_netlink(pyudev.Context())
+            monitor.filter_by('usb', 'usb_device')
+            monitor.start()
+            print("USB watcher:     OK (pyudev monitor initialized)")
+        except (ImportError, OSError, ValueError) as error:
+            print(f"USB watcher:     FAILED: {error}; install system python3-pyudev / check udev")
+            result = 1
+        import ctypes
+        try:
+            ctypes.CDLL('libusb-1.0.so.0')
+            print("USB library:     OK (libusb-1.0.so.0)")
+        except OSError as error:
+            print(f"USB library:     NOT TESTED: {error}; install the system libusb-1.0 runtime")
+            result = 1
+    print("USB sandbox:     NOT TESTED; use doctor usb --session with an existing session")
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -1135,6 +1213,13 @@ def main() -> int:
     gpu_summary.add_argument("--policy", required=True)
     validate_gpu = subparsers.add_parser("validate-gpu")
     validate_gpu.add_argument("--policy", required=True)
+    for command in ("usb-summary", "validate-usb"):
+        subparsers.add_parser(command).add_argument("--policy", required=True)
+    subparsers.add_parser("doctor-usb").add_argument("--workspace", required=True)
+    subparsers.add_parser("usb-watch-summary").add_argument("--state", required=True)
+    watch_check = subparsers.add_parser("check-usb-watch")
+    watch_check.add_argument("--policy", required=True)
+    watch_check.add_argument("--state", required=True)
 
     doctor = subparsers.add_parser("doctor-gpu")
     doctor.add_argument("--workspace", required=True)
@@ -1160,7 +1245,7 @@ def main() -> int:
 
     value = subparsers.add_parser("value")
     value.add_argument("--policy", required=True)
-    value.add_argument("--key", required=True, choices=("home", "gpu-enabled"))
+    value.add_argument("--key", required=True, choices=("home", "gpu-enabled", "usb-enabled"))
 
     register = subparsers.add_parser("register-synthetics")
     register.add_argument("--policy", required=True)
@@ -1175,6 +1260,22 @@ def main() -> int:
     unregister.add_argument("--session-id", required=True)
 
     args = parser.parse_args()
+    if args.command == "usb-watch-summary":
+        if not Path(args.state).exists():
+            return 0
+        private_session_file(Path(args.state))
+        state = json.loads(Path(args.state).read_text())
+        if not isinstance(state, dict):
+            fail("invalid USB watcher state")
+        status = state.get('state', 'unknown')
+        if status == 'ready' and not process_identity_matches(state.get('pid', 0), state.get('start_ticks', '')):
+            status = 'stopped unexpectedly'
+        print(f"USB watcher:     {status}")
+        if state.get('reason'):
+            print(f"USB reason:      {state['reason']}")
+        return 0
+    if args.command == "doctor-usb":
+        return doctor_usb(args.workspace)
     if args.command == "doctor-gpu":
         return doctor_gpu(args.workspace)
     if args.command == "fingerprint":
@@ -1190,6 +1291,15 @@ def main() -> int:
                     sys.stdout.buffer.write((record["session_id"] + "\0" + record["policy_digest"] + "\0" + record["policy_version"] + "\0").encode())
             elif record["policy_digest"] != args.current_digest:
                 print(f"Other session:   {record['session_id']} {record['state']} policy={record['policy_version']} digest={record['policy_digest']}")
+                state_path = Path(args.runtime_root, record['session_id'], 'usb-watch.json')
+                if state_path.exists():
+                    try:
+                        private_session_file(state_path)
+                        state = json.loads(state_path.read_text())
+                        if isinstance(state, dict) and state.get('state') == 'revoked':
+                            print(f"USB revoked:     {state.get('reason', 'unknown')}")
+                    except (OSError, ValueError, PolicyError):
+                        pass
         return int(any(r["state"] == "unverifiable" for r in records))
     if args.command == "holder-check":
         reason = "verified"
@@ -1205,7 +1315,7 @@ def main() -> int:
                     if record[key] != value:
                         reason = f"requested {key} does not match saved session"
                         break
-        except (PolicyError, gpu.GPUError, OSError) as error:
+        except (PolicyError, gpu.GPUError, usb.USBError, OSError) as error:
             reason = str(error)
         valid = reason == "verified"
         if args.diagnose:
@@ -1242,6 +1352,33 @@ def main() -> int:
         if manifest.get("policy_digest") != args.policy_digest:
             fail("policy manifest digest does not match daemon argument")
         return 0
+    if args.command == "check-usb-watch":
+        private_session_file(Path(args.state))
+        state = json.loads(Path(args.state).read_text())
+        if not isinstance(state, dict):
+            fail("invalid USB watcher state")
+        if state.get("state") != "ready" or state.get("policy_digest") != manifest["policy_digest"]:
+            fail(f"USB watcher unavailable/revoked: {state.get('reason', 'not ready')}")
+        heartbeat = state.get('heartbeat')
+        if (type(heartbeat) not in (int, float) or not math.isfinite(heartbeat)
+                or not 0 <= time.monotonic() - heartbeat <= 5):
+            fail("USB watcher heartbeat expired or invalid")
+        pid, ticks = state.get('pid'), state.get('start_ticks')
+        if type(pid) is not int or pid <= 1 or not isinstance(ticks, str) or not process_identity_matches(pid, ticks):
+            fail("USB watcher is no longer running")
+        expected = ["-I", str(Path(__file__).with_name("native-lab-usb-watch.py")),
+                    "--policy", args.policy, "--state", args.state,
+                    "--parent-pid", str(state.get("parent_pid")), "--parent-start", str(state.get("parent_start"))]
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        if [os.fsdecode(a) for a in argv[1:-1]] != expected or not process_identity_matches(pid, ticks):
+            fail("USB watcher process identity mismatch")
+        return 0
+    if args.command == "usb-summary":
+        print("\n".join(usb.summary(manifest.get("usb", usb.disabled()))))
+        return 0
+    if args.command == "validate-usb":
+        usb.revalidate(manifest.get("usb", usb.disabled()))
+        return 0
     if args.command == "gpu-summary":
         print("\n".join(gpu.summary(manifest.get("gpu", gpu.disabled()))))
         return 0
@@ -1259,6 +1396,9 @@ def main() -> int:
     if args.command == "value":
         if args.key == "home":
             print(manifest["home"]["logical"])
+            return 0
+        if args.key == "usb-enabled":
+            print(int(bool(manifest.get("usb", usb.disabled())["nodes"])))
             return 0
         if args.key == "gpu-enabled":
             print(int(manifest.get("gpu", gpu.disabled())["provider"] != "none"))
@@ -1278,6 +1418,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (PolicyError, gpu.GPUError, OSError) as error:
+    except (PolicyError, gpu.GPUError, usb.USBError, OSError) as error:
         print(f"native-lab-policy: {error}", file=sys.stderr)
         raise SystemExit(1)

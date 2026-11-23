@@ -35,6 +35,8 @@ jobs:
             openssh-server \
             python3 \
             python3-venv \
+            python3-pyudev \
+            libusb-1.0-0 \
             ripgrep \
             shellcheck \
             socat \
@@ -72,6 +74,7 @@ jobs:
           test -x native-lab-smoke.sh
           test -x native-lab-policy-smoke.sh
           test -x native-lab-gpu-smoke.sh
+          test -x native-lab-usb-smoke.sh
 
       - name: Check Bash syntax
         run: |
@@ -81,13 +84,17 @@ jobs:
             native-lab-session \
             native-lab-smoke.sh \
             native-lab-policy-smoke.sh \
-            native-lab-gpu-smoke.sh
+            native-lab-gpu-smoke.sh \
+            native-lab-usb-smoke.sh
 
       - name: Check Python syntax
         run: |
           PYTHONPYCACHEPREFIX=/tmp/native-lab-pycache python3 -m py_compile \
             native-lab-policy.py \
             native_lab_gpu.py \
+            native_lab_usb.py \
+            native-lab-usb-watch.py \
+            native-lab-usb-probe.py \
             native-lab-gpu-probe.py \
             native-lab-mcp \
             native_lab_mcp/*.py \
@@ -108,10 +115,19 @@ jobs:
             native-lab-session \
             native-lab-smoke.sh \
             native-lab-policy-smoke.sh \
-            native-lab-gpu-smoke.sh
+            native-lab-gpu-smoke.sh \
+            native-lab-usb-smoke.sh
 
-      - name: GPU policy tests (no physical GPU required)
-        run: python3 -m unittest -v tests.test_gpu tests.test_startup_logging
+      - name: GPU and USB policy/supervisor tests (no hardware required)
+        run: python3 -m unittest -v tests.test_gpu tests.test_startup_logging tests.test_usb tests.test_usb_watch tests.test_usb_integration
+
+      - name: Verify USB hardware smoke requires explicit opt-in
+        run: |
+          set +e
+          ./native-lab-usb-smoke.sh
+          result=$?
+          set -e
+          test "$result" -eq 77
 
       - name: Verify unavailable GPU is explicitly skipped
         run: |

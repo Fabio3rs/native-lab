@@ -39,6 +39,9 @@ stage 'checking control directory'
 [[ -d "$CONTROL_DIR" && ! -L "$CONTROL_DIR" ]] || die "invalid control directory: $CONTROL_DIR"
 chmod 700 "$CONTROL_DIR"
 
+stage 'validating USB policy inside sandbox'
+python3 -I /run/native-lab-bootstrap/native-lab-policy.py validate-usb \
+    --policy /run/native-lab-bootstrap/resolved-policy.json
 stage 'validating GPU policy inside sandbox'
 python3 -I /run/native-lab-bootstrap/native-lab-policy.py validate-gpu \
     --policy /run/native-lab-bootstrap/resolved-policy.json

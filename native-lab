@@ -9,10 +9,10 @@ PATH=$HOST_PATH
 export PATH
 
 readonly PROFILE="default"
-readonly POLICY_VERSION="3"
+readonly POLICY_VERSION="4"
 # Leave time for the daemon's mount timeout and diagnostic cleanup.
 readonly STARTUP_TIMEOUT_SECONDS="15"
-readonly STOP_GRACE_SECONDS="2"
+readonly STOP_GRACE_SECONDS="10"
 
 POLICY_TMP=
 VERBOSE=0
@@ -36,7 +36,7 @@ Usage:
   native-lab status
   native-lab stop
   native-lab stop --all
-  native-lab doctor gpu [--session]
+  native-lab doctor gpu|usb [--session]
 EOF
     exit 2
 }
@@ -128,6 +128,7 @@ resolve_policy() {
         die 'cannot read sandbox home from resolved policy'
     [[ "$SANDBOX_HOME" == /* ]] || die 'resolved policy returned an invalid sandbox home'
     SANDBOX_RUNTIME="/run/user/$(id -u)"
+    USB_ENABLED=$("$PYTHON_BIN" -I "$POLICY_HELPER" value --policy "$POLICY_TMP" --key usb-enabled)
     GPU_ENABLED=$("$PYTHON_BIN" -I "$POLICY_HELPER" value --policy "$POLICY_TMP" --key gpu-enabled)
 }
 
@@ -224,6 +225,27 @@ session_alive() {
     "$SSH_BIN" "${SSH_ARGS[@]}" "$login_user@native-lab" true </dev/null >/dev/null 2>&1
 }
 
+validate_session_usb_access() {
+    [[ "$USB_ENABLED" == 1 ]] || return 0
+    "$PYTHON_BIN" -I "$POLICY_HELPER" check-usb-watch --policy "$POLICY_FILE" --state "$SESSION_DIR/usb-watch.json" || return 1
+    "$PYTHON_BIN" -I "$POLICY_HELPER" validate-usb --policy "$POLICY_FILE" || return 1
+    local login_user
+    IFS= read -r login_user <"$CONTROL_DIR/user"
+    build_ssh_args
+    encode_remote_command /usr/bin/python3 -I /run/native-lab-bootstrap/native-lab-policy.py \
+        validate-usb --policy /run/native-lab-bootstrap/resolved-policy.json
+    "$SSH_BIN" "${SSH_ARGS[@]}" "$login_user@native-lab" "$REMOTE_COMMAND" </dev/null
+}
+
+validate_session_resources() {
+    if ! validate_session_usb_access; then
+        terminate_holder || true
+        printf 'native-lab: USB validation failed; session revoked\n' >&2
+        return 1
+    fi
+    validate_session_gpu_access
+}
+
 validate_session_gpu_access() {
     [[ "$GPU_ENABLED" == 1 ]] || return 0
     local login_user
@@ -313,7 +335,7 @@ terminate_holder() {
 
 cleanup_stale_state() {
     rm -rf -- "$CONTROL_DIR"
-    rm -f -- "$PID_FILE" "$INFO_FILE" "$POLICY_FILE" "$MASK_FILE"
+    rm -f -- "$PID_FILE" "$INFO_FILE" "$POLICY_FILE" "$MASK_FILE" "$SESSION_DIR/usb-watch.json"
 }
 
 cleanup_session_synthetics() {
@@ -383,14 +405,14 @@ ensure_session() {
     reject_metadata_collision
     if session_alive; then
         holder_matches || die "session is operational but holder identity is invalid: $HOLDER_DIAGNOSTIC"
-        validate_session_gpu_access || die 'GPU devices cannot be opened after SSH; refusing workload'
+        validate_session_resources || die 'Authorized devices cannot be opened after SSH; refusing workload'
         return 0
     fi
     acquire_lock
     reject_metadata_collision
     if session_alive; then
         holder_matches || die "session is operational but holder identity is invalid: $HOLDER_DIAGNOSTIC"
-        validate_session_gpu_access || die 'GPU devices cannot be opened after SSH; refusing workload'
+        validate_session_resources || die 'Authorized devices cannot be opened after SSH; refusing workload'
         release_lock
         return 0
     fi
@@ -412,10 +434,10 @@ ensure_session() {
         fi
         exit 1
     fi
-    if ! validate_session_gpu_access; then
+    if ! validate_session_resources; then
         terminate_holder || true
         release_lock
-        die 'GPU devices cannot be opened after SSH; startup aborted'
+        die 'Authorized devices cannot be opened after SSH; startup aborted'
     fi
     release_lock
 }
@@ -478,6 +500,8 @@ status_command() {
     printf 'Policy:          %s\n' "$POLICY_VERSION"
     printf 'Policy digest:   %s\n' "$POLICY_DIGEST"
     "$PYTHON_BIN" -I "$POLICY_HELPER" gpu-summary --policy "$POLICY_TMP"
+    "$PYTHON_BIN" -I "$POLICY_HELPER" usb-summary --policy "$POLICY_TMP"
+    "$PYTHON_BIN" -I "$POLICY_HELPER" usb-watch-summary --state "$SESSION_DIR/usb-watch.json"
     printf 'RO roots:        %s\n' "$ro_count"
     printf 'Trusted projects: %s\n' "$trusted_count"
     if [[ -s "$INFO_FILE" ]]; then
@@ -545,9 +569,9 @@ main() {
     [[ -r "$POLICY_HELPER" ]] || die "missing policy helper: $POLICY_HELPER"
     # Doctor does not create runtime directories or recover synthetic mounts.
     if [[ "$1" == doctor ]]; then
-        [[ "${2:-}" == gpu && ($# == 2 || ($# == 3 && "$3" == --session)) ]] || usage
+        [[ ("${2:-}" == gpu || "${2:-}" == usb) && ($# == 2 || ($# == 3 && "$3" == --session)) ]] || usage
         resolve_host_tool python3 PYTHON_BIN
-        "$PYTHON_BIN" -I "$POLICY_HELPER" doctor-gpu --workspace "$WORKSPACE" || return 1
+        "$PYTHON_BIN" -I "$POLICY_HELPER" "doctor-$2" --workspace "$WORKSPACE" || return 1
         if (($# == 2)); then return 0; fi
         validate_runtime_dir
         resolve_host_tcb
@@ -565,7 +589,11 @@ main() {
         reject_metadata_collision
         holder_matches || die 'existing session holder identity is invalid'
         session_alive || die 'existing session SSH is not available'
-        encode_remote_command /usr/bin/python3 -I /run/native-lab-bootstrap/native-lab-gpu-probe.py
+        if [[ "$2" == usb ]]; then
+            USB_ENABLED=$("$PYTHON_BIN" -I "$POLICY_HELPER" value --policy "$POLICY_FILE" --key usb-enabled)
+            validate_session_usb_access || die 'USB session validation failed'
+        fi
+        encode_remote_command /usr/bin/python3 -I "/run/native-lab-bootstrap/native-lab-$2-probe.py"
         IFS= read -r login_user <"$CONTROL_DIR/user"
         build_ssh_args
         "$SSH_BIN" "${SSH_ARGS[@]}" "$login_user@native-lab" "$REMOTE_COMMAND"

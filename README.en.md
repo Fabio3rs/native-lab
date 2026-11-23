@@ -173,7 +173,7 @@ Use it only with disposable or version-controlled workspaces, keep backups, and
 run only code whose risk you accept. Failure to create any essential property
 aborts startup; there is no fallback to direct host execution.
 
-## Filesystem policy v3
+## Filesystem policy v4
 
 The root is no longer `--ro-bind / /`. It starts empty with `--tmpfs /`, and
 only explicitly allowed sources are mounted:
@@ -447,9 +447,104 @@ A future NVIDIA provider may adopt CDI/Container Toolkit concepts, but must
 resolve UVM, matching libraries, UUIDs and its own capabilities. Workspace CDI
 specifications or hooks will never be trusted authorization sources.
 
+## Per-workspace USB access
+
+USB is opt-in in the trusted host config (`~/.config/native-lab/config.toml`,
+or `$XDG_CONFIG_HOME/native-lab/config.toml`). Version 1 remains valid without
+USB; use version 2 for USBFS access through libusb/PyUSB:
+
+```toml
+version = 2
+
+[usb]
+default = "none"
+
+[usb.workspaces."/path/to/workspace"]
+on_disconnect = "stop-session"
+devices = [
+  { name = "hantek", vid = "0783", pid = "5725", required = true }
+]
+```
+
+Append the table to your existing config, preserving other authorizations.
+Workspace paths are absolute and canonicalized, with no inheritance for
+children. Missing authorization or `devices = []` disables USB. Each rule
+requires `name`, `vid` and `pid`; IDs are four-digit hexadecimal strings.
+Optional `serial` and `port` filters are cumulative; for example,
+`port = "1-6.5"`. Port topology can change with host changes and is not a
+permanent serial identity. Without additional filters, exactly one matching
+device must exist. Ambiguity, duplicate names, overlapping selections and
+user-supplied `/dev/...` paths are rejected.
+
+`required` defaults to `true`. Setting it to `false` permits initial absence,
+but never permission or identity failures. Absent optional devices are not
+added to running sessions; a subsequent invocation resolves the policy again.
+`on_disconnect` only accepts `"stop-session"` (the default), including for
+optional devices that were mounted.
+
+Only authorized `/dev/bus/usb/BBB/DDD` nodes are mounted. GPU and USB share a
+read-only `/sys`: libusb enumeration can expose metadata about other devices,
+but their USBFS nodes remain inaccessible. `/run/udev`, `/dev/ttyUSB*` and
+`/dev/ttyACM*` are not mounted. USBFS authorization permits device operations,
+not only descriptor reads. Host permissions must allow `O_RDWR`; NativeLab
+does not modify modes, groups, ACLs or udev rules.
+
+Active USB requires pyudev and libudev in the **system Python** invoked with
+`-I` (`python3-pyudev` on Debian/Ubuntu). Applications and diagnostics need
+libusb 1.0 (`libusb-1.0-0`). Installing pyudev only in a workspace venv does
+not satisfy the host watcher. Disabled USB does not require pyudev. If all authorized devices are optional and absent, doctor validates disabled USB without requiring pyudev or libusb.
+
+The watcher subscribes before Bubblewrap starts, then reconciles identity.
+The host, bootstrap and SSH process validate identity and opening. Removal,
+identity changes, lost access or watcher failure stop the entire session,
+including agents inside it. Additional reconciliation runs every second;
+revocation is not an instantaneous kernel guarantee. The supervisor independently checks a heartbeat refreshed only after successful reconciliation and stops the session when it is older than 5 seconds. There is no live remount,
+transparent reconnection or automatic retry of interrupted commands. The next
+`run` rediscovers devices. Multiple sessions may share a device; applications
+must coordinate conflicting use/interface claims.
+
+```bash
+native-lab doctor usb                # host/config diagnostics; creates no session
+native-lab run true                  # start the authorized session
+native-lab doctor usb --session      # watcher, mounts and libusb over SSH
+native-lab status
+native-lab stop --all                # works with missing hardware/invalid config
+```
+
+`doctor usb` checks each rule, ambiguity, presence, sysfs identity, opening
+permissions, monitor initialization and libusb availability. It reports
+per-device errors and permission guidance. `--session` requires an existing
+session with the current policy; it checks exposed nodes, enumerates, opens
+and reads descriptors with libusb, without claims, resets, driver detaches or
+Hantek protocol commands. Failures return nonzero. Host-only diagnostics do
+not prove namespace/SSH access. After disconnection, inspect `daemon.log` and
+the revocation reason listed alongside other sessions.
+
+Hardware-independent tests:
+
+```bash
+python3 -m unittest -v tests.test_usb tests.test_usb_watch tests.test_usb_integration
+```
+
+The physical smoke requires explicit opt-in and uses temporary config/runtime,
+leaving your config intact. It tests access, shared sessions, reuse and an
+unauthorized workspace:
+
+```bash
+./native-lab-usb-smoke.sh --require-hardware 0783 5725
+# Optionally constrain the port:
+./native-lab-usb-smoke.sh --require-hardware 0783 5725 1-6.5
+```
+
+Without `--require-hardware`, it exits 77 (not run). To test disconnection
+manually, start `native-lab run sleep 120` in an authorized workspace, unplug
+the device and inspect termination/logs. Reconnect, then run `native-lab run
+true` and `native-lab doctor usb --session`. Tests never automatically reset
+or disconnect physical hardware.
+
 ## Policy digest and session identity
 
-`POLICY_VERSION=3`, `MANIFEST_VERSION=2`. Before choosing a session, the launcher resolves and
+`POLICY_VERSION=4`, `MANIFEST_VERSION=3`. Before choosing a session, the launcher resolves and
 sorts:
 
 - RW and RO roots;
@@ -519,7 +614,7 @@ offer that customization.
 ## Requirements and installation
 
 - Linux with user namespaces and network namespaces enabled;
-- Bash;
+- Bash 5.1+;
 - Python 3.11+ (`tomllib` in the standard library);
 - bubblewrap, socat, and ripgrep;
 - OpenSSH client and server;
@@ -535,6 +630,9 @@ native-lab-session
 native-lab-policy.py
 native_lab_gpu.py
 native-lab-gpu-probe.py
+native_lab_usb.py
+native-lab-usb-watch.py
+native-lab-usb-probe.py
 ```
 
 `XDG_RUNTIME_DIR` must be absolute, exist, belong to the user, have mode `0700`,
