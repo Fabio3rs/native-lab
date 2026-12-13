@@ -11,7 +11,7 @@ while IFS= read -r _nl_name; do
     _nl_caller_env["$_nl_name"]=${!_nl_name}
     case "$_nl_name" in
         XDG_CONFIG_HOME|XDG_RUNTIME_DIR) ;;
-        *) export -n "$_nl_name" ;;
+        *) export -n "${_nl_name?}" ;;
     esac
 done < <(compgen -e)
 unset -v _nl_name

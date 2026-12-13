@@ -219,6 +219,8 @@ special=$'spaces, \'quotes\', "$dollar", backtick ` and newline\n'
 # The prefix is already mounted by filesystem policy. Each command gets the
 # development variables of its own CLI invocation on the same holder.
 for compiler in first-cxx second-cxx; do
+    # Variables must expand inside the sandbox.
+    # shellcheck disable=SC2016
     SDK_ROOT="$EXTRA_RO" PKG_CONFIG_PATH="$EXTRA_RO/pkgconfig" CXX="$compiler" \
         CUSTOM_BUILD_VAR="$special" CFLAGS=caller CXXFLAGS=caller \
         AWS_SECRET_ACCESS_KEY=secret SSH_AUTH_SOCK=/host-agent \
