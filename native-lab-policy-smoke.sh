@@ -52,6 +52,19 @@ write_native_config() {
             printf 'extra_read_only = ["%s"]\n' "$EXTRA_RO"
         fi
         printf '%s\n' 'extra_trusted_project_deny_globs = ["**/*.secret"]'
+        cat <<'EOF'
+
+[environment]
+inherit = ["SDK_ROOT", "CUSTOM_BUILD_VAR", "HOME", "SSH_AUTH_SOCK", "NATIVE_LAB_TEST_TOKEN"]
+unset = ["CFLAGS"]
+
+[environment.set]
+CFLAGS = "removed"
+CXXFLAGS = "configured"
+HOME = "/caller-home"
+SSH_AUTH_SOCK = "/caller-agent"
+LD_PRELOAD = "/caller-library"
+EOF
     } >"$NATIVE_CONFIG"
     chmod 600 "$NATIVE_CONFIG"
 }
@@ -82,7 +95,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM HUP
 
-for dependency in bwrap socat ssh sshd ssh-keygen flock rg python3 getent; do
+for dependency in bwrap socat ssh sshd ssh-keygen flock rg python3 getent pkg-config; do
     command -v "$dependency" >/dev/null 2>&1 || fail "missing dependency: $dependency"
 done
 [[ "$REAL_HOME" == /* && "$REAL_HOME" != / ]] || fail 'passwd returned an unsafe HOME'
@@ -194,6 +207,45 @@ in_current run sh -c '
 ' _ "$TRUSTED" "$UNTRUSTED" "$EXTRA_RO" "$NPM_EXEC" "$NPM_CACHE_PROBE" ||
     fail 'resolved filesystem policy does not preserve the filesystem isolation contract'
 pass 'workspace RW, trusted/extra RO, secret masks and private HOME/runtime work'
+
+mkdir "$EXTRA_RO/pkgconfig"
+cat >"$EXTRA_RO/pkgconfig/native-lab-probe.pc" <<'EOF'
+Name: native-lab-probe
+Description: Native Lab development environment probe
+Version: 1.2.3
+EOF
+environment_session=$(in_current status | awk '/^Session:/ {print $2}')
+special=$'spaces, \'quotes\', "$dollar", backtick ` and newline\n'
+# The prefix is already mounted by filesystem policy. Each command gets the
+# development variables of its own CLI invocation on the same holder.
+for compiler in first-cxx second-cxx; do
+    SDK_ROOT="$EXTRA_RO" PKG_CONFIG_PATH="$EXTRA_RO/pkgconfig" CXX="$compiler" \
+        CUSTOM_BUILD_VAR="$special" CFLAGS=caller CXXFLAGS=caller \
+        AWS_SECRET_ACCESS_KEY=secret SSH_AUTH_SOCK=/host-agent \
+        in_current run sh -ec '
+            test "$SDK_ROOT" = "$1"
+            test "$CXX" = "$2"
+            test "$CUSTOM_BUILD_VAR" = "$3"
+            test "${CFLAGS+x}" != x
+            test "$CXXFLAGS" = configured
+            test "$HOME" != /caller-home
+            test "${SSH_AUTH_SOCK+x}${LD_PRELOAD+x}${AWS_SECRET_ACCESS_KEY+x}${NATIVE_LAB_TEST_TOKEN+x}" = ""
+            test "$(pkg-config --modversion native-lab-probe)" = 1.2.3
+            ! ( : >"$SDK_ROOT/new-file" ) 2>/dev/null
+        ' _ "$EXTRA_RO" "$compiler" "$special"
+done
+[[ "$(in_current status | awk '/^Session:/ {print $2}')" == "$environment_session" ]]
+diagnosis=$(SDK_ROOT="$EXTRA_RO" PKG_CONFIG_PATH="$EXTRA_RO/pkgconfig" in_current doctor env)
+grep -q '^SDK_ROOT .*Explicitly allowed (inherited)$' <<<"$diagnosis"
+grep -q '^Configured extra prefixes: 1 authorized read-only, 0 missing$' <<<"$diagnosis"
+[[ "$diagnosis" != *"$EXTRA_RO"* ]]
+pass 'workloads inherit fresh development variables and discover packages in an authorized read-only prefix'
+
+printf '\nCMAKE_GENERATOR = "Ninja"\n' >>"$NATIVE_CONFIG"
+[[ "$(in_current status | awk '/^Session:/ {print $2}')" != "$environment_session" ]]
+write_native_config
+pass 'changing environment policy changes session identity'
+
 
 grep -q write "$CURRENT/normal.txt" || fail 'workspace normal-file write did not persist'
 grep -q write "$CURRENT/.env" || fail 'workspace .env write did not persist'

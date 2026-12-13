@@ -575,10 +575,43 @@ Nenhuma sessão de outro workspace é selecionada por similaridade de nome.
 
 ## Ambiente e host-side TCB
 
-O `bwrap` usa `--clearenv` e define apenas um ambiente básico. Não são
-encaminhados automaticamente `SSH_AUTH_SOCK`, D-Bus, display, Xauthority,
-gpg-agent, tokens ou credenciais cloud. O comando remoto recebe o PATH original
-do caller, HOME privado, TMPDIR privado e XDG_RUNTIME_DIR privado.
+O `bwrap` usa `--clearenv`. A CLI aplica a política de ambiente depois do
+bootstrap da sessão, a cada `run`, inclusive quando acionado pelo MCP. Uma nova
+invocação lê o ambiente exportado do seu caller. Para o MCP, esse é o ambiente
+do processo servidor. Alterar valores exportados não troca o holder. Alterar a
+política no TOML muda o digest da sessão.
+
+A allowlist padrão inclui `PATH`, `CMAKE_PREFIX_PATH`, `PKG_CONFIG_PATH`,
+`PKG_CONFIG_LIBDIR`, `PKG_CONFIG_SYSROOT_DIR`, `CXX_MODULE_PATH`, `XDG_DATA_DIRS`,
+seletores de compilador e toolchain, flags de compilação e linking, opções de
+generator e paralelismo do CMake/CTest e `PKG_CONFIG`. Tokens e credenciais cloud
+ficam fora da allowlist padrão. `HOME`, `TMPDIR`, os diretórios privados XDG,
+variáveis de autenticação e exibição reservadas, `LD_PRELOAD`, `LD_AUDIT`,
+`BASH_ENV`, `ENV` e `NATIVE_LAB_*` ficam sob controle do Native Lab.
+
+No config do usuário, `inherit_dev = false` desativa a lista padrão. `inherit`
+autoriza nomes adicionais, `set` substitui os valores herdados e `unset` prevalece
+sobre ambos, respeitando as variáveis reservadas. Sem um PATH herdado ou
+explícito, o Native Lab fornece o PATH de sistema, salvo quando removido por
+`unset`.
+
+```toml
+[filesystem]
+extra_read_only = ["~/.local/sdk"]
+
+[environment]
+inherit = ["SDK_ROOT"]
+unset = ["CFLAGS"]
+
+[environment.set]
+CMAKE_GENERATOR = "Ninja"
+```
+
+Exporte no shell os caminhos que as ferramentas consultam, como
+`CXX_MODULE_PATH` para o `cxx_execute` e `CMAKE_PREFIX_PATH` para o CMake.
+`extra_read_only` autoriza o acesso ao prefixo de forma independente. Use
+`native-lab doctor env` para conferir a origem das variáveis e os avisos de
+caminhos sem imprimir seus valores.
 
 O PATH do caller não é usado para construir a sandbox. `bwrap`, `ssh`, `socat`,
 `python3`, `rg`, `nohup` e `flock` são resolvidos por um PATH host-side fixo,

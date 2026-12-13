@@ -1,9 +1,20 @@
-#!/bin/bash
+#!/bin/bash -p
 set -euo pipefail
 
 umask 077
 
-readonly CALLER_PATH=${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+# Capture exported values before reducing the host-side environment.
+unset -v _nl_caller_env _nl_name
+declare -A _nl_caller_env=()
+while IFS= read -r _nl_name; do
+    [[ "$_nl_name" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ && -v "$_nl_name" ]] || continue
+    _nl_caller_env["$_nl_name"]=${!_nl_name}
+    case "$_nl_name" in
+        XDG_CONFIG_HOME|XDG_RUNTIME_DIR) ;;
+        *) export -n "$_nl_name" ;;
+    esac
+done < <(compgen -e)
+unset -v _nl_name
 readonly HOST_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 PATH=$HOST_PATH
 export PATH
@@ -36,6 +47,7 @@ Usage:
   native-lab status
   native-lab stop
   native-lab stop --all
+  native-lab doctor env
   native-lab doctor gpu|usb [--session]
 EOF
     exit 2
@@ -444,7 +456,25 @@ ensure_session() {
 
 encode_remote_command() {
     local arg
-    REMOTE_COMMAND="cd $(posix_quote "$WORKSPACE") && HOME=$(posix_quote "$SANDBOX_HOME") XDG_RUNTIME_DIR=$(posix_quote "$SANDBOX_RUNTIME") TMPDIR=/tmp PATH=$(posix_quote "$CALLER_PATH") exec"
+    REMOTE_COMMAND="cd $(posix_quote "$WORKSPACE") && HOME=$(posix_quote "$SANDBOX_HOME") XDG_RUNTIME_DIR=$(posix_quote "$SANDBOX_RUNTIME") TMPDIR=/tmp PATH=$(posix_quote "$HOST_PATH") exec"
+    for arg in "$@"; do
+        REMOTE_COMMAND+=" $(posix_quote "$arg")"
+    done
+}
+
+write_caller_environment() {
+    local name
+    for name in "${!_nl_caller_env[@]}"; do
+        printf '%s=%s\0' "$name" "${_nl_caller_env[$name]}"
+    done
+}
+
+encode_workload_command() {
+    local payload arg
+    payload=$(write_caller_environment | "$PYTHON_BIN" -I "$POLICY_HELPER" \
+        workload-environment --policy "$POLICY_TMP") || die 'cannot prepare workload environment'
+    REMOTE_COMMAND="cd $(posix_quote "$WORKSPACE") && exec /usr/bin/python3 -I /run/native-lab-bootstrap/native-lab-policy.py exec-workload"
+    REMOTE_COMMAND+=" $(posix_quote "$SANDBOX_HOME") $(posix_quote "$SANDBOX_RUNTIME") $payload"
     for arg in "$@"; do
         REMOTE_COMMAND+=" $(posix_quote "$arg")"
     done
@@ -468,7 +498,7 @@ run_command() {
     fi
     show_other_sessions >&2
     release_workspace_lock
-    encode_remote_command "$@"
+    encode_workload_command "$@"
 
     local login_user
     IFS= read -r login_user <"$CONTROL_DIR/user"
@@ -568,6 +598,12 @@ main() {
     [[ -x "$DAEMON" ]] || die "missing executable: $DAEMON"
     [[ -r "$POLICY_HELPER" ]] || die "missing policy helper: $POLICY_HELPER"
     # Doctor does not create runtime directories or recover synthetic mounts.
+    if [[ "$1" == doctor && "${2:-}" == env ]]; then
+        (($# == 2)) || usage
+        resolve_host_tool python3 PYTHON_BIN
+        write_caller_environment | "$PYTHON_BIN" -I "$POLICY_HELPER" doctor-env --workspace "$WORKSPACE"
+        return
+    fi
     if [[ "$1" == doctor ]]; then
         [[ ("${2:-}" == gpu || "${2:-}" == usb) && ($# == 2 || ($# == 3 && "$3" == --session)) ]] || usage
         resolve_host_tool python3 PYTHON_BIN

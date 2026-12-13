@@ -575,10 +575,22 @@ signaled; similar workspace names do not match.
 
 ## Environment and host-side TCB
 
-`bwrap` uses `--clearenv` and sets only a basic environment. `SSH_AUTH_SOCK`,
-D-Bus, display, Xauthority, gpg-agent, cloud tokens, and credentials are not
-forwarded automatically. The remote command receives the caller's original
-PATH, a private HOME, private TMPDIR, and private XDG_RUNTIME_DIR.
+`bwrap` uses `--clearenv`. Each CLI or MCP workload gets a fresh selection of
+the invoking process's exported variables after session bootstrap. The default
+allowlist covers `PATH`, CMake, pkg-config, `CXX_MODULE_PATH` for `cxx_execute`,
+`XDG_DATA_DIRS`, compiler and toolchain selectors, and build/link flags.
+For MCP, the invoking process is the MCP server.
+
+In the user config, `[environment]` supports `inherit_dev = false` to
+disable the default allowlist and `inherit = ["SDK_ROOT"]` to extend it.
+`[environment.set]` overrides inherited values and `unset` in `[environment]`
+removes values after overrides. Native Lab keeps its private and reserved
+variables under its own control. Cloud credentials and tokens are outside the
+default allowlist. The environment policy is included in the session digest.
+
+Use `[filesystem].extra_read_only` to authorize access to an SDK prefix.
+Run `native-lab doctor env` to check variable sources and path diagnostics
+without printing their values.
 
 The caller's PATH is not used to build the sandbox. `bwrap`, `ssh`, `socat`,
 `python3`, `rg`, `nohup`, and `flock` are resolved through a fixed host-side

@@ -9,14 +9,15 @@ import hashlib
 import importlib.util
 import json
 import math
-import time
 import os
 import pwd
 import re
+import shlex
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -168,10 +169,94 @@ def expect_string_list(value: Any, label: str) -> list[str]:
     return result
 
 
+HOST_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+DEV_ENV = frozenset("""
+    PATH CMAKE_PREFIX_PATH PKG_CONFIG_PATH PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR
+    CXX_MODULE_PATH XDG_DATA_DIRS CC CXX CPP LD AR AS NM RANLIB STRIP OBJCOPY OBJDUMP
+    CPPFLAGS CFLAGS CXXFLAGS LDFLAGS LDLIBS LIBS CMAKE_GENERATOR
+    CMAKE_GENERATOR_PLATFORM CMAKE_GENERATOR_TOOLSET CMAKE_TOOLCHAIN_FILE
+    CMAKE_BUILD_PARALLEL_LEVEL CTEST_PARALLEL_LEVEL PKG_CONFIG
+""".split())
+OPTIONAL_ENV = frozenset("""
+    SDK_ROOT LD_LIBRARY_PATH LIBRARY_PATH CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH
+    GCC_EXEC_PREFIX COMPILER_PATH LLVM_DIR Clang_DIR VCPKG_ROOT CUDA_HOME CUDA_PATH
+    ROCM_PATH HIP_PATH JAVA_HOME MAKEFLAGS
+""".split())
+PRIVATE_ENV = frozenset("""
+    HOME TMPDIR XDG_RUNTIME_DIR XDG_DATA_HOME XDG_CACHE_HOME XDG_CONFIG_HOME
+""".split())
+BLOCKED_ENV = frozenset("""
+    SSH_AUTH_SOCK DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY XAUTHORITY
+    LD_PRELOAD LD_AUDIT BASH_ENV ENV
+""".split())
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def protected_env(name: str) -> bool:
+    return name in PRIVATE_ENV or name in BLOCKED_ENV or name.startswith("NATIVE_LAB_")
+
+
+def parse_environment(raw: Any) -> dict[str, Any]:
+    table = expect_table(raw, "[environment]")
+    if set(table) - {"inherit_dev", "inherit", "unset", "set"}:
+        fail("unknown [environment] keys")
+    inherit = expect_string_list(table.get("inherit", []), "environment.inherit")
+    unset = expect_string_list(table.get("unset", []), "environment.unset")
+    explicit = expect_table(table.get("set", {}), "[environment.set]")
+    for name in (*inherit, *unset, *explicit):
+        if not ENV_NAME.fullmatch(name):
+            fail("invalid variable name in [environment]")
+    for name, value in explicit.items():
+        if not isinstance(value, str) or "\x00" in value:
+            fail(f"environment.set.{name} must be a string without NUL")
+    return {
+        "default_allowlist": sorted(DEV_ENV) if expect_bool(
+            table.get("inherit_dev", True), "environment.inherit_dev"
+        ) else [],
+        "inherit": sorted(set(inherit)),
+        "unset": sorted(set(unset)),
+        "set": explicit,
+    }
+
+
+def workload_environment(policy: dict[str, Any], caller: dict[str, str]) -> dict[str, str]:
+    allowed = set(policy["default_allowlist"]) | set(policy["inherit"])
+    values = {"PATH": HOST_PATH}
+    values.update({name: caller[name] for name in allowed & caller.keys()})
+    values.update(policy["set"])
+    return {
+        name: value for name, value in values.items()
+        if not protected_env(name) and name not in policy["unset"]
+    }
+
+
+def read_caller_environment() -> dict[str, str]:
+    return dict(
+        os.fsdecode(record).split("=", 1)
+        for record in sys.stdin.buffer.read().split(b"\0") if record
+    )
+
+
+def exec_workload(home: str, runtime: str, payload: str, command: list[str]) -> int:
+    values, unset = json.loads(payload)
+    environment = {
+        name: os.environ[name] for name in ("USER", "LOGNAME", "SHELL", "LANG")
+        if name in os.environ and name not in unset
+    }
+    environment.update({name: value for name, value in values.items() if not protected_env(name)})
+    environment.update(HOME=home, TMPDIR="/tmp", XDG_RUNTIME_DIR=runtime)
+    try:
+        os.execvpe(command[0], command, environment)
+    except OSError as error:
+        print(f"native-lab: {command[0]}: {error.strerror}", file=sys.stderr)
+        return 127 if isinstance(error, FileNotFoundError) else 126
+
+
 def parse_native_config(
     path: Path | None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     defaults: dict[str, Any] = {
+        "environment": parse_environment({}),
         "gpu": {},
         "usb": {},
         "codex": {
@@ -188,7 +273,7 @@ def parse_native_config(
         return defaults, {"version": 1}
 
     raw = load_toml(path, "NativeLab config")
-    allowed_root = {"version", "codex", "filesystem", "gpu", "usb"}
+    allowed_root = {"version", "codex", "filesystem", "gpu", "usb", "environment"}
     unknown = sorted(set(raw) - allowed_root)
     if unknown:
         fail(f"unknown NativeLab config keys: {', '.join(unknown)}")
@@ -208,6 +293,7 @@ def parse_native_config(
         fail(f"unknown [filesystem] keys: {', '.join(unknown)}")
 
     resolved = {
+        "environment": parse_environment(raw.get("environment", {})),
         "gpu": gpu.parse_config(raw.get("gpu"), version),
         "usb": usb.parse_config(raw.get("usb"), version),
         "codex": {
@@ -529,13 +615,7 @@ def collapse_masks(masks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
-def compile_policy(workspace: str, rg: str, runtime_root: str, read_only: bool = False) -> dict[str, Any]:
-    workspace = os.path.realpath(workspace)
-    if not os.path.isdir(workspace):
-        fail(f"workspace is not a directory: {workspace}")
-    reject_control_characters(workspace, "workspace")
-    home, home_canonical = real_home()
-
+def native_config_location(workspace: str, home: str) -> tuple[str, Path | None]:
     xdg_config_home = os.environ.get("XDG_CONFIG_HOME")
     if xdg_config_home:
         if not os.path.isabs(xdg_config_home):
@@ -549,6 +629,17 @@ def compile_policy(workspace: str, rg: str, runtime_root: str, read_only: bool =
         config_root = os.path.join(home, ".config")
     native_config_name = os.path.join(config_root, "native-lab", "config.toml")
     native_config_path = checked_config_path(native_config_name, workspace, "NativeLab config")
+    return native_config_name, native_config_path
+
+
+def compile_policy(workspace: str, rg: str, runtime_root: str, read_only: bool = False) -> dict[str, Any]:
+    workspace = os.path.realpath(workspace)
+    if not os.path.isdir(workspace):
+        fail(f"workspace is not a directory: {workspace}")
+    reject_control_characters(workspace, "workspace")
+    home, home_canonical = real_home()
+
+    native_config_name, native_config_path = native_config_location(workspace, home)
     native, native_meta = parse_native_config(native_config_path)
 
     codex_path_name = expand_tilde(native["codex"]["config_path"], home, "codex.config_path")
@@ -646,6 +737,7 @@ def compile_policy(workspace: str, rg: str, runtime_root: str, read_only: bool =
         "gpu": gpu.resolve(native["gpu"].get(workspace), workspace, home,
             [e["destination"] for e in system_read_only + user_roots] + trusted_projects),
         "usb": usb.resolve(native["usb"].get(workspace), workspace),
+        "environment": native["environment"],
         "manifest_version": MANIFEST_VERSION,
         "policy_version": POLICY_VERSION,
         "profile": "default",
@@ -1075,6 +1167,62 @@ def list_sessions(runtime_root: str, workspace: str, daemon: str) -> list[dict[s
     return records
 
 
+
+def doctor_env(workspace: str) -> int:
+    workspace = os.path.realpath(workspace)
+    home, canonical_home = real_home()
+    _, path = native_config_location(workspace, home)
+    config, _ = parse_native_config(path)
+    policy = config["environment"]
+    caller = read_caller_environment()
+    effective = workload_environment(policy, caller)
+    explicit = set(policy["inherit"])
+    allowed = explicit | set(policy["default_allowlist"])
+    names = DEV_ENV | OPTIONAL_ENV | PRIVATE_ENV | BLOCKED_ENV | explicit | set(policy["set"]) | set(policy["unset"])
+    names |= {name for name in caller if name.startswith("NATIVE_LAB_")}
+    print("Native Lab — Development environment")
+    for name in sorted(names):
+        if name in PRIVATE_ENV:
+            status = "Sandbox private"
+        elif protected_env(name):
+            status = "Blocked"
+        elif name in policy["unset"]:
+            status = "Unset by policy"
+        elif name in policy["set"]:
+            status = "Explicit value"
+        elif name in allowed and name in caller:
+            status = "Explicitly allowed (inherited)" if name in explicit else "Inherited"
+        elif name in effective:
+            status = "Sandbox default"
+        elif name in allowed:
+            status = "Not set"
+        else:
+            status = "Not allowed"
+        print(f"{name:<28} {status}")
+    roots, configured = collect_read_only_roots(
+        home, canonical_home, workspace, config["filesystem"]["extra_read_only"]
+    )
+    visible = [workspace, *SYSTEM_READ_ONLY, *(entry["destination"] for entry in roots)]
+    extras = [entry for entry in configured if entry["origin"] == "extra"]
+    if extras:
+        present = sum(entry["present"] for entry in extras)
+        print(f"Configured extra prefixes: {present} authorized read-only, {len(extras) - present} missing")
+    path_variables = (
+        "SDK_ROOT", "PATH", "CMAKE_PREFIX_PATH", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR",
+        "PKG_CONFIG_SYSROOT_DIR", "CXX_MODULE_PATH", "XDG_DATA_DIRS", "LD_LIBRARY_PATH",
+    )
+    for name in path_variables:
+        if name not in effective:
+            continue
+        paths = [os.path.normpath(p) for p in effective[name].split(os.pathsep) if os.path.isabs(p)]
+        missing = sum(not os.path.exists(p) for p in paths)
+        uncovered = sum(os.path.exists(p) and not any(is_within(p, root) for root in visible) for p in paths)
+        if missing or uncovered:
+            print(f"{name:<28} {missing} missing on host, {uncovered} outside checked mounts")
+    print("Path checks cover workspace, system and user read-only roots. Runtime mounts were not probed.")
+    return 0
+
+
 def doctor_gpu(workspace: str) -> int:
     """Read-only diagnostics: do not run compile_policy/registry recovery here."""
     workspace = os.path.realpath(workspace)
@@ -1259,7 +1407,26 @@ def main() -> int:
     unregister.add_argument("--runtime-root", required=True)
     unregister.add_argument("--session-id", required=True)
 
+    subparsers.add_parser("doctor-env").add_argument("--workspace", required=True)
+    subparsers.add_parser("workload-environment").add_argument("--policy", required=True)
+    workload = subparsers.add_parser("exec-workload")
+    workload.add_argument("home")
+    workload.add_argument("runtime")
+    workload.add_argument("payload")
+    workload.add_argument("argv", nargs=argparse.REMAINDER)
+
     args = parser.parse_args()
+    if args.command == "doctor-env":
+        return doctor_env(args.workspace)
+    if args.command == "exec-workload":
+        if not args.argv:
+            fail("missing workload command")
+        return exec_workload(args.home, args.runtime, args.payload, args.argv)
+    if args.command == "workload-environment":
+        manifest = load_manifest(Path(args.policy))
+        values = workload_environment(manifest["environment"], read_caller_environment())
+        print(shlex.quote(json.dumps([values, manifest["environment"]["unset"]])))
+        return 0
     if args.command == "usb-watch-summary":
         if not Path(args.state).exists():
             return 0
